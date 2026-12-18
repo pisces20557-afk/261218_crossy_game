@@ -1,0 +1,1854 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D 무한 길건너 게임</title>
+  <style>
+    /* 전체 페이지 기본 레이아웃: 파스텔 하늘색 -> 연보라 그라데이션 배경 */
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: linear-gradient(180deg, #DDF1FF 0%, #F3E5FF 100%);
+      color: #4A4E69;
+      font-family: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    }
+
+    h1 {
+      font-size: 1.3rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: #5E548E;
+      text-shadow: 0 2px 6px rgba(255, 255, 255, 0.8);
+    }
+
+    /* 게임 캔버스 테두리 및 포근한 그림자 */
+    canvas {
+      display: block;
+      background-color: #DDF1FF;
+      border: 5px solid #FFFFFF;
+      border-radius: 20px;
+      box-shadow: 0 18px 40px rgba(130, 120, 170, 0.25);
+    }
+
+    /* 하단 조작 안내 문구 */
+    .controls {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: #6B708D;
+    }
+  </style>
+</head>
+<body>
+  <h1>3D 무한 길건너 게임</h1>
+  <!-- 기존 틀 유지: 가로 9칸(450px) x 세로 12칸(600px) 크기의 캔버스 -->
+  <canvas id="gameCanvas" width="450" height="600"></canvas>
+  <p class="controls">이동: 방향키 (↑ ↓ ← →) 또는 WASD | 다시 시작: 스페이스바</p>
+
+  <script>
+    // 캔버스 요소와 2D 그리기 컨텍스트 가져오기
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+
+    // 게임판 격자 설정 (한 칸 50px, 가로 9칸, 세로 12칸) - 기존 틀 유지
+    const TILE_SIZE = 50;
+    const GRID_COLS = 9;
+    const GRID_ROWS = 12;
+    const LOGICAL_WIDTH = GRID_COLS * TILE_SIZE;
+    const LOGICAL_HEIGHT = GRID_ROWS * TILE_SIZE;
+    let dpr = Math.min(window.devicePixelRatio || 1, 3);
+
+    /**
+     * devicePixelRatio에 맞춰 캔버스 물리 해상도를 설정하고 안티앨리어싱을 유지하는 함수
+     */
+    function setupCanvasResolution() {
+      dpr = Math.min(window.devicePixelRatio || 1, 3);
+      canvas.style.width = `${LOGICAL_WIDTH}px`;
+      canvas.style.height = `${LOGICAL_HEIGHT}px`;
+      canvas.width = Math.round(LOGICAL_WIDTH * dpr);
+      canvas.height = Math.round(LOGICAL_HEIGHT * dpr);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+    }
+    setupCanvasResolution();
+    window.addEventListener("resize", setupCanvasResolution);
+
+    // 최고 점수 저장용 localStorage 키
+    const HIGH_SCORE_KEY = "crossy_chicken_high_score";
+
+    // 통일된 파스텔 + 네온 포인트(핫핑크, 민트) 자동차 컬러 팔레트
+    const CAR_PALETTES = [
+      { top: "#FF6B9E", front: "#EB5086", side: "#CC396D", highlight: "#FFA6C4" }, // 네온 핫핑크 포인트
+      { top: "#42E6BC", front: "#27C9A0", side: "#18AB86", highlight: "#9CF5DE" }, // 네온 민트 포인트
+      { top: "#FFE57A", front: "#F0CE54", side: "#D6B138", highlight: "#FFF2B8" }, // 파스텔 레몬옐로
+      { top: "#C4A8FF", front: "#A888EB", side: "#8C6BCC", highlight: "#E3D4FF" }, // 파스텔 라벤더
+      { top: "#82D1FF", front: "#60B8EB", side: "#439CCC", highlight: "#C2E8FF" }  // 파스텔 스카이블루
+    ];
+
+    // 월드 줄(row) 데이터를 저장하는 Map (key: worldRow, value: lane 객체)
+    const lanes = new Map();
+
+    // 플레이어 상태 객체 (기존 게임 로직 좌표 + 시각 전용 애니메이션 상태)
+    const player = {
+      px: Math.floor(GRID_COLS / 2) * TILE_SIZE, // 가로 픽셀 위치 (4번 칸)
+      row: 0,                                    // 현재 서 있는 월드 행 번호
+      hopProgress: 0,                            // 점프 애니메이션 진행도 (1 -> 0)
+      facingDir: 1,                              // 마지막 가로 이동 방향 (1: 오른쪽, -1: 왼쪽)
+      idleTime: 0,                               // 대기 숨쉬기 애니메이션 누적 시간
+      landingDustSpawned: true,                  // 착지 먼지 퍼프 생성 여부
+      hitByCar: false,                           // 차에 부딪혀 납작해진 상태 여부
+      starAngle: 0                               // 충돌 시 머리 위 별 회전 각도
+    };
+
+    // 착지 시 바닥에 피어오르는 하얀 먼지 퍼프 파티클 배열
+    let dustParticles = [];
+
+    // 둥글고 귀여운 폰트 스택 (외부 폰트 없이 시스템 Rounded 계열 우선)
+    const ROUND_FONT = '"Jua", "Gaegu", "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif';
+
+    // 카메라, 점수, 게임 상태 변수
+    let cameraRow = 0;
+    let maxGeneratedRow = -1;
+    let score = 0;
+    let highScore = loadHighScore();
+    let gameState = "start"; // "start" | "playing" | "gameover"
+    let lastTime = 0;
+    let animTime = 0; // 물결, 통나무 둥실, 차 통통, 나비/구름용 누적 시간
+    let audioCtx = null;
+
+    // 게임오버 "다시 하기" 버튼 영역 (클릭/터치 판정용)
+    const retryBtnBounds = { x: 135, y: 342, w: 180, h: 46 };
+
+    // 배경을 천천히 지나가는 구름 그림자(최대 2개)와 나비(최대 2마리)
+    const ambientClouds = [
+      { wx: -3.2, rowOffset: 3.5, speed: 0.35, rx: 1.5, ry: 0.8 },
+      { wx: 2.0, rowOffset: 8.5, speed: 0.25, rx: 1.8, ry: 0.9 }
+    ];
+    const ambientButterflies = [
+      { wx: -2.0, rowOffset: 2.5, vx: 0.42, phase: 0.0, color: "#FFB3C7" },
+      { wx: 1.5, rowOffset: 6.5, vx: -0.36, phase: 2.1, color: "#FFE8A3" }
+    ];
+
+    /**
+     * Web Audio API를 이용해 이동 시 경쾌한 효과음을 재생하는 함수
+     */
+    function playMoveSound() {
+      try {
+        if (!audioCtx) {
+          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+          if (!AudioContextClass) return;
+          audioCtx = new AudioContextClass();
+        }
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume();
+        }
+
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(340, now);
+        osc.frequency.exponentialRampToValueAtTime(560, now + 0.065);
+
+        gain.gain.setValueAtTime(0.11, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        osc.start(now);
+        osc.stop(now + 0.08);
+      } catch {
+        // 오디오 재생이 제한된 환경에서는 무시
+      }
+    }
+
+    /**
+     * localStorage에서 최고 점수를 불러오는 함수
+     */
+    function loadHighScore() {
+      try {
+        const saved = localStorage.getItem(HIGH_SCORE_KEY);
+        return saved ? Number(saved) || 0 : 0;
+      } catch {
+        return 0;
+      }
+    }
+
+    /**
+     * localStorage에 최고 점수를 저장하는 함수
+     */
+    function saveHighScore(value) {
+      try {
+        localStorage.setItem(HIGH_SCORE_KEY, String(value));
+      } catch {
+        // 스토리지 접근이 제한된 환경에서는 무시
+      }
+    }
+
+    /**
+     * 지정된 범위 [min, max] 사이의 정수 난수를 반환하는 헬퍼 함수
+     */
+    function randInt(min, max) {
+      return Math.floor(Math.random() * (max - min + 1)) + min;
+    }
+
+    // =========================================================================
+    // 3D 원근 투영 및 둥근 클레이(점토) 렌더링 유틸리티
+    // =========================================================================
+
+    /**
+     * 3D 월드 좌표(타일 단위)를 2D 캔버스 화면 좌표로 원근 투영하는 함수 (쿼터뷰 유지)
+     */
+    function project3D(wx, wy, wz) {
+      const depth = Math.max(0.25, 1 + wy * 0.032);
+      const scale = 1 / depth;
+
+      const screenX = LOGICAL_WIDTH / 2 + wx * TILE_SIZE * scale;
+      const screenY = LOGICAL_HEIGHT - 22 - (wy * 56 + wz * 52) * scale;
+
+      return { x: screenX, y: screenY, scale };
+    }
+
+    /**
+     * 4개의 화면 좌표를 모서리가 둥근(라운드) 사각형 경로로 채우는 헬퍼 함수
+     */
+    function fillRoundedQuad(p0, p1, p2, p3, radius, fillStyle) {
+      const pts = [p0, p1, p2, p3];
+      ctx.fillStyle = fillStyle;
+      ctx.beginPath();
+
+      for (let i = 0; i < 4; i++) {
+        const prev = pts[(i + 3) % 4];
+        const curr = pts[i];
+        const next = pts[(i + 1) % 4];
+
+        const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+        const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+        const r1 = Math.min(radius, d1 * 0.35);
+        const r2 = Math.min(radius, d2 * 0.35);
+
+        const startX = curr.x + ((prev.x - curr.x) / (d1 || 1)) * r1;
+        const startY = curr.y + ((prev.y - curr.y) / (d1 || 1)) * r1;
+        const endX = curr.x + ((next.x - curr.x) / (d2 || 1)) * r2;
+        const endY = curr.y + ((next.y - curr.y) / (d2 || 1)) * r2;
+
+        if (i === 0) {
+          ctx.moveTo(startX, startY);
+        } else {
+          ctx.lineTo(startX, startY);
+        }
+        ctx.quadraticCurveTo(curr.x, curr.y, endX, endY);
+      }
+
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    /**
+     * 모서리가 둥근 3D 클레이/장난감 블록을 원근 투영으로 그리는 함수
+     * 부드러운 앰비언트 + 약한 디렉셔널 라이트 명암 적용
+     */
+    function drawClayBox3D(x, y, z, w, d, h, colors, roundness = 5) {
+      const b0 = project3D(x, y, z);
+      const b1 = project3D(x + w, y, z);
+      const b2 = project3D(x + w, y + d, z);
+      const b3 = project3D(x, y + d, z);
+
+      const t0 = project3D(x, y, z + h);
+      const t1 = project3D(x + w, y, z + h);
+      const t2 = project3D(x + w, y + d, z + h);
+      const t3 = project3D(x, y + d, z + h);
+
+      const r = roundness * b0.scale;
+
+      // 1. 보이는 옆면 (부드러운 명암)
+      const centerX = x + w / 2;
+      if (centerX < -0.02) {
+        fillRoundedQuad(b1, b2, t2, t1, r * 0.75, colors.side);
+      } else if (centerX > 0.02) {
+        fillRoundedQuad(b3, b0, t0, t3, r * 0.75, colors.side);
+      }
+
+      // 2. 앞면 (중간 밝기)
+      fillRoundedQuad(b0, b1, t1, t0, r * 0.85, colors.front);
+
+      // 3. 윗면 (가장 밝음 + 포근한 그라데이션 하이라이트)
+      const grad = ctx.createLinearGradient(t3.x, t3.y, t1.x, t1.y);
+      grad.addColorStop(0, colors.highlight || colors.top);
+      grad.addColorStop(0.65, colors.top);
+      grad.addColorStop(1, colors.top);
+      fillRoundedQuad(t0, t1, t2, t3, r, grad);
+    }
+
+    /**
+     * 둥글고 폭신한 클레이 구체(구름 나무 잎, 바퀴, 디테일용)를 그리는 함수
+     */
+    function drawClaySphere3D(wx, wy, wz, radiusTile, colorTop, colorShade, highlight) {
+      const p = project3D(wx, wy, wz);
+      const r = radiusTile * TILE_SIZE * p.scale;
+
+      const grad = ctx.createRadialGradient(
+        p.x - r * 0.3,
+        p.y - r * 0.3,
+        r * 0.1,
+        p.x,
+        p.y,
+        r
+      );
+      grad.addColorStop(0, highlight);
+      grad.addColorStop(0.5, colorTop);
+      grad.addColorStop(1, colorShade);
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    /**
+     * 바닥에 부드럽게 번진 동그란 소프트 섀도우를 그리는 함수 (투명도 0.15~0.25)
+     */
+    function drawSoftShadow3D(cx, cy, cz, rx, ry, alpha = 0.2) {
+      const p = project3D(cx, cy, cz);
+      const pxRx = Math.max(2, rx * TILE_SIZE * p.scale);
+      const pxRy = Math.max(2, ry * TILE_SIZE * p.scale);
+
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.scale(1, pxRy / pxRx);
+
+      const grad = ctx.createRadialGradient(0, 0, pxRx * 0.15, 0, 0, pxRx);
+      grad.addColorStop(0, `rgba(75, 85, 115, ${alpha})`);
+      grad.addColorStop(0.65, `rgba(75, 85, 115, ${alpha * 0.45})`);
+      grad.addColorStop(1, "rgba(75, 85, 115, 0)");
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, pxRx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 월드 줄 생성 및 관리 (기존 로직 유지, 나무 배치 밀도만 살짝 낮춤)
+    // =========================================================================
+
+    /**
+     * 새로운 월드 행(row)의 지형과 장애물/자동차/통나무를 생성하는 함수
+     */
+    function createLane(row) {
+      let type = "grass";
+      if (row >= 2) {
+        const roll = Math.random();
+        if (roll < 0.35) {
+          type = "grass";
+        } else if (roll < 0.7) {
+          type = "road";
+        } else {
+          type = "river";
+        }
+      }
+
+      const lane = {
+        row,
+        type,
+        trees: new Set(),
+        treeKinds: new Map(), // 연두 나무("green") vs 연분홍 꽃나무("pink")
+        decorations: [],      // 잔디 위 작은 꽃, 버섯, 둥근 바위 장식
+        cars: [],
+        logs: []
+      };
+
+      if (type === "grass") {
+        // 잔디 한 줄당 나무를 2~4그루 랜덤 배치 (캐릭터가 지나갈 칸은 반드시 비워둠)
+        const treeTypes = ["sakura", "cloud", "pine", "lemon"];
+        if (row >= 1) {
+          const targetTreeCount = randInt(2, 4);
+          // 이전 줄에서 막히지 않은 빈 칸 중 최소 1개 이상은 반드시 비워 경로 보장
+          const prevLane = lanes.get(row - 1);
+          const candidateCols = [];
+          for (let col = 0; col < GRID_COLS; col++) {
+            candidateCols.push(col);
+          }
+
+          // 앞줄에 연결되는 안전 통로 열 1개 우선 확보
+          const openFromPrev = candidateCols.filter(
+            (c) => !prevLane || prevLane.type !== "grass" || !prevLane.trees.has(c)
+          );
+          const safeCol =
+            row === 1
+              ? Math.floor(GRID_COLS / 2)
+              : openFromPrev.length > 0
+              ? openFromPrev[randInt(0, openFromPrev.length - 1)]
+              : Math.floor(GRID_COLS / 2);
+
+          // 나머지 칸을 섞어서 2~4그루 선택
+          const availableCols = candidateCols.filter((c) => c !== safeCol);
+          for (let i = availableCols.length - 1; i > 0; i--) {
+            const j = randInt(0, i);
+            [availableCols[i], availableCols[j]] = [availableCols[j], availableCols[i]];
+          }
+
+          for (let i = 0; i < targetTreeCount && i < availableCols.length; i++) {
+            const col = availableCols[i];
+            lane.trees.add(col);
+            lane.treeKinds.set(col, {
+              kind: treeTypes[randInt(0, treeTypes.length - 1)],
+              scale: 0.8 + Math.random() * 0.4 // 80% ~ 120%
+            });
+          }
+        }
+
+        // 나무가 없는 칸(나무 사이)에 가끔 꽃, 버섯, 작은 돌 소품 추가 (최대 3개)
+        const decoKinds = ["flower-white", "flower-pink", "mushroom", "rock"];
+        for (let col = 0; col < GRID_COLS && lane.decorations.length < 3; col++) {
+          if (lane.trees.has(col)) continue;
+          if (row === 0 && col === Math.floor(GRID_COLS / 2)) continue;
+          if (Math.random() < 0.24) {
+            lane.decorations.push({
+              col,
+              kind: decoKinds[randInt(0, decoKinds.length - 1)],
+              ox: (Math.random() - 0.5) * 0.32,
+              oy: (Math.random() - 0.5) * 0.28
+            });
+          }
+        }
+      } else if (type === "road") {
+        const dir = Math.random() < 0.5 ? 1 : -1;
+        const speed = randInt(120, 230);
+        const count = randInt(1, 2);
+        const carWidth = TILE_SIZE * 1.2; // 한 칸 너비의 약 1.2배
+        const spacing = (LOGICAL_WIDTH + carWidth) / count;
+        const offset = randInt(0, TILE_SIZE * 2);
+        const models = ["hatchback", "bus", "taxi"];
+        const model = models[randInt(0, models.length - 1)];
+        // 택시는 노란색(레몬옐로), 그 외 차종은 5가지 팝 컬러 중 랜덤 적용
+        const palette =
+          model === "taxi"
+            ? CAR_PALETTES[2]
+            : CAR_PALETTES[randInt(0, CAR_PALETTES.length - 1)];
+
+        for (let i = 0; i < count; i++) {
+          lane.cars.push({
+            x: ((i * spacing + offset) % (LOGICAL_WIDTH + carWidth)) - carWidth,
+            width: carWidth,
+            speed,
+            dir,
+            model,
+            palette,
+            phase: Math.random() * Math.PI * 2
+          });
+        }
+      } else if (type === "river") {
+        const prevLane = lanes.get(row - 1);
+        const dir =
+          prevLane && prevLane.type === "river"
+            ? -prevLane.logs[0].dir
+            : Math.random() < 0.5
+            ? 1
+            : -1;
+        const speed = randInt(75, 130);
+        const tileLen = randInt(2, 3);
+        const logWidth = tileLen * TILE_SIZE;
+        const count = 2;
+        const spacing = (LOGICAL_WIDTH + logWidth) / count;
+        const offset = randInt(0, TILE_SIZE);
+
+        const logPalettes = [
+          { top: "#F7E7CE", front: "#E6D2B5", side: "#D1BC9D", highlight: "#FFF5E6", ring: "#D4B996", endBg: "#FFF8EE" }, // 크림베이지
+          { top: "#FFB8B1", front: "#EB9E96", side: "#D4847C", highlight: "#FFD9D5", ring: "#E08D84", endBg: "#FFEBE8" }, // 연한 코랄
+          { top: "#D5C4FF", front: "#BDA8EB", side: "#A28CD4", highlight: "#EAE0FF", ring: "#AC95DE", endBg: "#F4EEFF" }  // 연보라
+        ];
+        const logPalette = logPalettes[randInt(0, logPalettes.length - 1)];
+
+        for (let i = 0; i < count; i++) {
+          const decoRoll = Math.random();
+          const logDeco = decoRoll < 0.25 ? "lilypad" : decoRoll < 0.45 ? "flower" : null;
+          lane.logs.push({
+            x: ((i * spacing + offset) % (LOGICAL_WIDTH + logWidth)) - logWidth,
+            width: logWidth,
+            speed,
+            dir,
+            palette: logPalette,
+            deco: logDeco,
+            decoOffset: (Math.random() - 0.5) * 0.4,
+            phase: Math.random() * Math.PI * 2
+          });
+        }
+      }
+
+      return lane;
+    }
+
+    /**
+     * 카메라 시야에 맞춰 위쪽 줄을 미리 생성하고, 지나간 아래쪽 줄은 삭제하는 함수
+     */
+    function syncLanesWithCamera() {
+      const neededMaxRow = Math.ceil(cameraRow) + GRID_ROWS + 6;
+      while (maxGeneratedRow < neededMaxRow) {
+        maxGeneratedRow += 1;
+        lanes.set(maxGeneratedRow, createLane(maxGeneratedRow));
+      }
+
+      const minKeepRow = Math.floor(cameraRow) - 2;
+      for (const row of lanes.keys()) {
+        if (row < minKeepRow) {
+          lanes.delete(row);
+        }
+      }
+    }
+
+    /**
+     * 게임을 초기 상태로 리셋하는 함수
+     */
+    function resetGame(nextState = "playing") {
+      lanes.clear();
+      maxGeneratedRow = -1;
+      player.px = Math.floor(GRID_COLS / 2) * TILE_SIZE;
+      player.row = 0;
+      player.hopProgress = 0;
+      player.facingDir = 1;
+      player.idleTime = 0;
+      player.landingDustSpawned = true;
+      player.hitByCar = false;
+      player.starAngle = 0;
+      dustParticles = [];
+      cameraRow = 0;
+      score = 0;
+      gameState = nextState;
+      syncLanesWithCamera();
+    }
+
+    // =========================================================================
+    // 파스텔 토이 디오라마 3D 오브젝트 그리기 함수들
+    // =========================================================================
+
+    /**
+     * 파스텔 톤 3D 지형 줄(민트 체커 잔디, 웜그레이 도로, 연하늘 강물)을 그리는 함수
+     */
+    function drawLaneFloor3D(lane) {
+      const wy = lane.row - cameraRow;
+
+      if (lane.type === "grass") {
+        // 틈새나 반투명 비침 현상이 없도록 줄 전체 불투명 베이스를 먼저 그린 뒤 연두/민트 체크무늬 배치
+        drawClayBox3D(
+          -GRID_COLS / 2,
+          wy,
+          -0.18,
+          GRID_COLS,
+          1,
+          0.32,
+          {
+            top: "#BEEFD6",
+            front: "#9FD9BC",
+            side: "#89C4A7",
+            highlight: "#D4F7E5"
+          },
+          0
+        );
+
+        for (let col = 0; col < GRID_COLS; col++) {
+          const wx = col - GRID_COLS / 2;
+          const isEven = (lane.row + col) % 2 === 0;
+          // 연두(#D9F4B8)와 민트(#BEEFD6) 두 가지 파스텔 톤 체크무늬
+          const topColor = isEven ? "#D9F4B8" : "#BEEFD6";
+          const frontColor = isEven ? "#BDE098" : "#9FD9BC";
+
+          // 앞면 체커 색상
+          const b0 = project3D(wx, wy, -0.18);
+          const b1 = project3D(wx + 1, wy, -0.18);
+          const f0 = project3D(wx, wy, 0.14);
+          const f1 = project3D(wx + 1, wy, 0.14);
+          fillRoundedQuad(b0, b1, f1, f0, 0, frontColor);
+
+          // 윗면 체커 타일 (빈틈없이 채움)
+          const t0 = project3D(wx, wy, 0.14);
+          const t1 = project3D(wx + 1, wy, 0.14);
+          const t2 = project3D(wx + 1, wy + 1, 0.14);
+          const t3 = project3D(wx, wy + 1, 0.14);
+          fillRoundedQuad(t0, t1, t2, t3, 0, topColor);
+        }
+        return 0.14;
+      }
+
+      if (lane.type === "road") {
+        // 도로: 연한 라벤더그레이
+        drawClayBox3D(
+          -GRID_COLS / 2,
+          wy,
+          -0.18,
+          GRID_COLS,
+          1,
+          0.22,
+          {
+            top: "#C7C2D9",
+            front: "#B3ADC7",
+            side: "#9E98B3",
+            highlight: "#D6D2E6"
+          },
+          0
+        );
+
+        // 흰색 점선 차선
+        for (let col = 0; col < GRID_COLS; col++) {
+          const wx = col - GRID_COLS / 2 + 0.22;
+          const p0 = project3D(wx, wy + 0.44, 0.045);
+          const p1 = project3D(wx + 0.52, wy + 0.44, 0.045);
+          const p2 = project3D(wx + 0.52, wy + 0.56, 0.045);
+          const p3 = project3D(wx, wy + 0.56, 0.045);
+          fillRoundedQuad(p0, p1, p2, p3, 2 * p0.scale, "rgba(255, 255, 255, 0.92)");
+        }
+        return 0.04;
+      }
+
+      // 강물: 파스텔 아쿠아(#AEE3FA) 수면
+      drawClayBox3D(
+        -GRID_COLS / 2,
+        wy,
+        -0.22,
+        GRID_COLS,
+        1,
+        0.16,
+        {
+          top: "#AEE3FA",
+          front: "#96D2EE",
+          side: "#80BFDE",
+          highlight: "#CAEEFD"
+        },
+        0
+      );
+
+      // 천천히 일렁이는 물결(사인파) + 은은한 물결 반짝임 애니메이션
+      for (let col = 0; col < GRID_COLS; col += 2) {
+        const waveShift = Math.sin(animTime * 1.8 + col * 0.9 + lane.row) * 0.14;
+        const waveY = 0.36 + Math.sin(animTime * 2.2 + col) * 0.06;
+        const wx = col - GRID_COLS / 2 + 0.25 + waveShift;
+        const p0 = project3D(wx, wy + waveY, -0.055);
+        const p1 = project3D(wx + 0.52, wy + waveY, -0.055);
+        const p2 = project3D(wx + 0.52, wy + waveY + 0.08, -0.055);
+        const p3 = project3D(wx, wy + waveY + 0.08, -0.055);
+        fillRoundedQuad(p0, p1, p2, p3, 3 * p0.scale, "rgba(255, 255, 255, 0.5)");
+
+        // 은은한 물결 반짝임 스파클
+        const sparklePulse = (Math.sin(animTime * 3.0 + col * 1.7 + lane.row * 2.3) + 1) * 0.5;
+        if (sparklePulse > 0.35) {
+          const sp = project3D(wx + 0.65, wy + 0.62 - waveY * 0.2, -0.052);
+          const alpha = (sparklePulse - 0.35) * 0.9;
+          const r = (1.6 + sparklePulse * 1.4) * sp.scale;
+          ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      return -0.06;
+    }
+
+    /**
+     * 잔디 위의 작은 꽃(흰색/분홍), 작은 버섯, 둥근 바위 장식을 그리는 함수
+     */
+    function drawGrassDecoration3D(deco, wy) {
+      const cx = deco.col - GRID_COLS / 2 + 0.5 + deco.ox;
+      const cy = wy + 0.5 + deco.oy;
+      const baseZ = 0.14;
+
+      if (deco.kind === "rock") {
+        drawSoftShadow3D(cx, cy, baseZ + 0.004, 0.16, 0.11, 0.16);
+        drawClaySphere3D(cx, cy, baseZ + 0.07, 0.13, "#D1D5DB", "#9CA3AF", "#F3F4F6");
+      } else if (deco.kind === "mushroom") {
+        drawSoftShadow3D(cx, cy, baseZ + 0.004, 0.12, 0.08, 0.16);
+        drawClayBox3D(cx - 0.04, cy - 0.04, baseZ, 0.08, 0.08, 0.09, {
+          top: "#FFF8E7",
+          front: "#F2E3C9",
+          side: "#DECBA8"
+        }, 3);
+        drawClaySphere3D(cx, cy, baseZ + 0.13, 0.11, "#FFB3C7", "#E68AA3", "#FFDCE6");
+      } else {
+        // 작은 꽃 (흰색 또는 분홍)
+        const p = project3D(cx, cy, baseZ + 0.04);
+        const r = 3.2 * p.scale;
+        const petalColor = deco.kind === "flower-pink" ? "#FFC8DD" : "#FFFFFF";
+        ctx.fillStyle = petalColor;
+        for (let i = 0; i < 5; i++) {
+          const a = (Math.PI * 2 * i) / 5;
+          ctx.beginPath();
+          ctx.arc(p.x + Math.cos(a) * r, p.y + Math.sin(a) * r * 0.75, r * 0.72, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = "#FFE066";
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 0.65, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    /**
+     * 4가지 감성적인 파스텔 나무/선인장 화분을 그리는 함수
+     * 1) 구름형 파스텔 초록 나무("cloud")
+     * 2) 벚꽃 느낌 연핑크 나무("sakura")
+     * 3) 뾰족한 동화풍 소나무("pine", 민트~초록 그라데이션)
+     * 4) 작은 선인장 화분("cactus")
+     */
+    function drawPuffTree3D(col, wy, treeMeta) {
+      const cx = col - GRID_COLS / 2 + 0.5;
+      const cy = wy + 0.5;
+      const baseZ = 0.14;
+      const kind = (treeMeta && treeMeta.kind) || "cloud";
+      const k = ((treeMeta && treeMeta.scale) || 1.0) * 1.5; // 기존 대비 약 1.5배 크기
+
+      // 1. 나무 아래 작고 부드러운 그림자
+      drawSoftShadow3D(cx, cy, baseZ + 0.005, 0.28 * k, 0.19 * k, 0.18);
+
+      if (kind === "cactus") {
+        // 4) 작은 선인장 화분 (파스텔 테라코타 화분 + 둥근 민트 선인장 + 꼭대기 작은 꽃)
+        const basePos = project3D(cx, cy, baseZ);
+        const s = basePos.scale * k;
+
+        ctx.save();
+        ctx.translate(basePos.x, basePos.y);
+        ctx.scale(s, s);
+
+        // 화분 몸통 (둥근 사다리꼴 느낌)
+        const potGrad = ctx.createLinearGradient(-8, -10, 8, 0);
+        potGrad.addColorStop(0, "#FFBFA9");
+        potGrad.addColorStop(0.5, "#F29F85");
+        potGrad.addColorStop(1, "#D98268");
+        ctx.fillStyle = potGrad;
+        ctx.beginPath();
+        ctx.roundRect(-8.5, -10, 17, 10, 4);
+        ctx.fill();
+
+        // 화분 윗테두리
+        ctx.fillStyle = "#FFCDBB";
+        ctx.beginPath();
+        ctx.roundRect(-10, -12.5, 20, 4.5, 2.5);
+        ctx.fill();
+
+        // 선인장 몸통 (네온 민트 포인트 그라데이션)
+        const cacGrad = ctx.createRadialGradient(-3, -24, 2, 0, -20, 12);
+        cacGrad.addColorStop(0, "#B8FCE6");
+        cacGrad.addColorStop(0.5, "#42E6BC");
+        cacGrad.addColorStop(1, "#27C9A0");
+        ctx.fillStyle = cacGrad;
+        ctx.beginPath();
+        ctx.roundRect(-6.5, -29, 13, 19, 6.5);
+        ctx.fill();
+
+        // 양쪽 작은 선인장 팔
+        ctx.beginPath();
+        ctx.roundRect(-11.5, -23, 6, 8.5, 3);
+        ctx.roundRect(5.5, -21, 6, 7.5, 3);
+        ctx.fill();
+
+        // 꼭대기 네온 핫핑크 꽃 포인트
+        ctx.fillStyle = "#FF4D8D";
+        ctx.beginPath();
+        ctx.arc(0, -30.5, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#FFE57A";
+        ctx.beginPath();
+        ctx.arc(0, -30.5, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+        return;
+      }
+
+      // 2. 굵고 짧은 연한 갈색 줄기 (공통)
+      drawClayBox3D(
+        cx - 0.11 * k,
+        cy - 0.11 * k,
+        baseZ,
+        0.22 * k,
+        0.22 * k,
+        0.22 * k,
+        {
+          top: "#E6B985",
+          front: "#D9A66C",
+          side: "#C28E56",
+          highlight: "#F2D2AB"
+        },
+        4
+      );
+
+      if (kind === "pine") {
+        // 3) 뾰족한 동화풍 소나무 (민트~초록 그라데이션 3단 원뿔)
+        const basePos = project3D(cx, cy, baseZ + 0.16 * k);
+        const s = basePos.scale * k;
+
+        ctx.save();
+        ctx.translate(basePos.x, basePos.y);
+        ctx.scale(s, s);
+
+        const tiers = [
+          { y: 0, w: 17, h: 17, cTop: "#9CF5DE", cBot: "#3BD6AE" },
+          { y: -11, w: 13.5, h: 15, cTop: "#B2F7E5", cBot: "#4AE0B8" },
+          { y: -21, w: 10, h: 14, cTop: "#CCFBF0", cBot: "#62EBCA" }
+        ];
+
+        for (const t of tiers) {
+          const grad = ctx.createLinearGradient(-t.w * 0.5, t.y - t.h, t.w * 0.5, t.y);
+          grad.addColorStop(0, t.cTop);
+          grad.addColorStop(1, t.cBot);
+
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.moveTo(0, t.y - t.h);
+          ctx.quadraticCurveTo(t.w, t.y - 2, t.w * 0.85, t.y + 2);
+          ctx.quadraticCurveTo(0, t.y + 5, -t.w * 0.85, t.y + 2);
+          ctx.quadraticCurveTo(-t.w, t.y - 2, 0, t.y - t.h);
+          ctx.closePath();
+          ctx.fill();
+
+          // 왼쪽 상단 은은한 하이라이트
+          ctx.fillStyle = "rgba(255, 255, 255, 0.25)";
+          ctx.beginPath();
+          ctx.ellipse(-t.w * 0.25, t.y - t.h * 0.45, 2.2, 4.5, 0.35, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.restore();
+        return;
+      }
+
+      // 1) 민트 구름("cloud"), 2) 벚꽃 핑크("sakura"), 3) 레몬옐로("lemon") 나무
+      const treePalettes = {
+        cloud:  { top: "#9BE5B0", shade: "#77CC8E", highlight: "#CFF5DA", accent: null },
+        sakura: { top: "#FFC2D9", shade: "#EB96B7", highlight: "#FFE6F0", accent: "rgba(255, 77, 141, 0.72)" },
+        lemon:  { top: "#FFE57A", shade: "#E6C34C", highlight: "#FFF5BD", accent: "rgba(255, 255, 255, 0.65)" }
+      };
+      const pal = treePalettes[kind] || treePalettes.cloud;
+
+      const zMid = baseZ + 0.36 * k;
+      drawClaySphere3D(cx - 0.16 * k, cy + 0.05 * k, zMid, 0.17 * k, pal.top, pal.shade, pal.highlight);
+      drawClaySphere3D(cx + 0.16 * k, cy + 0.05 * k, zMid, 0.17 * k, pal.top, pal.shade, pal.highlight);
+      drawClaySphere3D(cx - 0.09 * k, cy - 0.06 * k, zMid + 0.1 * k, 0.18 * k, pal.top, pal.shade, pal.highlight);
+      drawClaySphere3D(cx + 0.09 * k, cy - 0.04 * k, zMid + 0.08 * k, 0.17 * k, pal.top, pal.shade, pal.highlight);
+      drawClaySphere3D(cx, cy, zMid + 0.18 * k, 0.19 * k, pal.top, pal.shade, pal.highlight);
+
+      // 벚꽃/레몬 나무 꽃잎 하이라이트 포인트
+      if (pal.accent) {
+        const pTop = project3D(cx, cy, zMid + 0.22 * k);
+        ctx.fillStyle = pal.accent;
+        ctx.beginPath();
+        ctx.arc(pTop.x - 5 * pTop.scale * k, pTop.y - 2 * pTop.scale * k, 1.8 * pTop.scale * k, 0, Math.PI * 2);
+        ctx.arc(pTop.x + 6 * pTop.scale * k, pTop.y + 3 * pTop.scale * k, 1.5 * pTop.scale * k, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    /**
+     * 파스텔 톤(크림베이지, 연한 코랄, 연보라) 통나무 + 단순하고 귀여운 원 나이테 + 연잎/꽃 장식
+     */
+    function drawClayLog3D(log, wy) {
+      const lx = log.x / TILE_SIZE - GRID_COLS / 2;
+      const lw = log.width / TILE_SIZE;
+      const bobZ = Math.sin(animTime * 2.4 + (log.phase || 0)) * 0.02;
+      const baseZ = -0.05 + bobZ;
+      const logH = 0.19; // 두께(높이) 20% 축소 유지
+      const pal = log.palette || {
+        top: "#F7E7CE",
+        front: "#E6D2B5",
+        side: "#D1BC9D",
+        highlight: "#FFF5E6",
+        ring: "#D4B996",
+        endBg: "#FFF8EE"
+      };
+
+      // 1. 물 위에 떠 있는 부드러운 소프트 물결 그림자
+      drawSoftShadow3D(lx + lw / 2, wy + 0.5, -0.055, lw * 0.48, 0.29, 0.2);
+
+      // 2. 양 끝이 둥근 캡슐형 파스텔 통나무 몸통
+      drawClayBox3D(lx + 0.06, wy + 0.21, baseZ, lw - 0.12, 0.58, logH, pal, 10);
+
+      // 윗면 둥근 볼록함 하이라이트
+      drawClayBox3D(
+        lx + 0.12,
+        wy + 0.29,
+        baseZ + logH - 0.015,
+        lw - 0.24,
+        0.42,
+        0.07,
+        {
+          top: pal.highlight,
+          front: pal.top,
+          side: pal.front,
+          highlight: "#FFFFFF"
+        },
+        8
+      );
+
+      // 3. 양쪽 끝 둥근 단면 (단순하고 귀여운 원 나이테 + 작은 하이라이트)
+      const leftEnd = project3D(lx + 0.08, wy + 0.5, baseZ + logH * 0.62);
+      const rightEnd = project3D(lx + lw - 0.08, wy + 0.5, baseZ + logH * 0.62);
+
+      for (const endP of [leftEnd, rightEnd]) {
+        const rx = 5.6 * endP.scale;
+        const ry = 8.4 * endP.scale;
+
+        ctx.fillStyle = pal.side;
+        ctx.beginPath();
+        ctx.ellipse(endP.x, endP.y, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = pal.endBg;
+        ctx.beginPath();
+        ctx.ellipse(endP.x, endP.y, rx * 0.78, ry * 0.78, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 단순하고 귀여운 동심원 나이테
+        ctx.strokeStyle = pal.ring;
+        ctx.lineWidth = Math.max(1.0, endP.scale);
+        ctx.beginPath();
+        ctx.ellipse(endP.x, endP.y, rx * 0.42, ry * 0.42, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // 위에 작은 하이라이트
+        ctx.fillStyle = "rgba(255, 255, 255, 0.78)";
+        ctx.beginPath();
+        ctx.ellipse(endP.x - rx * 0.25, endP.y - ry * 0.32, rx * 0.2, ry * 0.16, -0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 4. 통나무 일부에 작은 연잎이나 꽃 장식
+      if (log.deco) {
+        const decoX = lx + lw * 0.5 + (log.decoOffset || 0);
+        const decoP = project3D(decoX, wy + 0.5, baseZ + logH + 0.07);
+        const ds = decoP.scale;
+
+        if (log.deco === "lilypad") {
+          // 작은 민트 연잎
+          ctx.fillStyle = "#6EE7B7";
+          ctx.beginPath();
+          ctx.ellipse(decoP.x, decoP.y, 7 * ds, 5 * ds, 0.15, 0.35, Math.PI * 2 - 0.15);
+          ctx.lineTo(decoP.x, decoP.y);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          // 작은 파스텔 꽃
+          ctx.fillStyle = "#FFC8DD";
+          for (let i = 0; i < 5; i++) {
+            const a = (Math.PI * 2 * i) / 5;
+            ctx.beginPath();
+            ctx.arc(decoP.x + Math.cos(a) * 3.6 * ds, decoP.y + Math.sin(a) * 2.8 * ds, 2.5 * ds, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = "#FFE066";
+          ctx.beginPath();
+          ctx.arc(decoP.x, decoP.y, 2.1 * ds, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    /**
+     * 귀엽고 트렌디한 "토이/장난감 감성" 미니카를 그리는 함수
+     * - 3가지 차종: 미니 해치백 / 작은 버스 / 택시(노란색 + TAXI 표지판)
+     * - 매끈한 플라스틱/젤리 질감 + 상단 하이라이트 + 외곽선 없는 부드러운 그림자
+     * - 반짝이는 큰 눈 + 볼터치 + 작은 미소 + 크고 굵은 바퀴 + 통통 튀는 모션
+     */
+    function drawClayCar3D(car, wy) {
+      const cx = (car.x + car.width / 2) / TILE_SIZE - GRID_COLS / 2;
+      const cy = wy + 0.5;
+      const bouncePhase = Math.abs(Math.sin(animTime * 9 + (car.phase || 0)));
+      const bounceZ = bouncePhase * 0.045;
+      const baseZ = 0.04 + bounceZ;
+      const dir = car.dir;
+      const model = car.model || "hatchback";
+
+      // 1. 어두운 외곽선 대신 바닥에 부드러운 소프트 그림자 (약 1.6배 크기 반영)
+      drawSoftShadow3D(cx, cy, 0.045, 0.68, 0.44, 0.22);
+
+      // 2. 투영된 중심점 기준으로 선명한 둥근 토이 미니카 렌더링 (약 1.6배)
+      const pos = project3D(cx, cy, baseZ);
+      const s = pos.scale * 1.6;
+
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      ctx.scale(dir * s, s);
+
+      // 통통 튀는 미세 스쿼시 & 스트레치
+      const stretchY = 1 + bouncePhase * 0.04;
+      const squashX = 1 - bouncePhase * 0.025;
+      ctx.scale(squashX, stretchY);
+
+      // 뒤쪽 바퀴 살짝 비치기 (입체감)
+      ctx.fillStyle = "#35384A";
+      ctx.beginPath();
+      ctx.arc(-9.5, -1.5, 5.8, 0, Math.PI * 2);
+      ctx.arc(9.5, -1.5, 5.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3. 차종별 매끈한 플라스틱/젤리 차체
+      const pal = car.palette;
+      const isBus = model === "bus";
+      const isTaxi = model === "taxi";
+
+      // 차체 입체 그라데이션 (상단 밝고 하단 부드러운 젤리 음영)
+      const bodyGrad = ctx.createLinearGradient(0, isBus ? -30 : -24, 0, -2);
+      bodyGrad.addColorStop(0, pal.highlight);
+      bodyGrad.addColorStop(0.35, pal.top);
+      bodyGrad.addColorStop(1, pal.front);
+
+      ctx.fillStyle = bodyGrad;
+      if (isBus) {
+        // 작은 버스: 통통하고 키가 큰 둥근 식빵형 미니버스
+        ctx.beginPath();
+        ctx.roundRect(-18.5, -27, 37, 24, 11);
+        ctx.fill();
+
+        // 상단 크림색 투톤 지붕 라인
+        ctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+        ctx.beginPath();
+        ctx.roundRect(-16, -25.5, 32, 7.5, 6);
+        ctx.fill();
+
+        // 둥근 옆 창문 2개
+        ctx.fillStyle = "#D8F3FF";
+        ctx.beginPath();
+        ctx.roundRect(-13.5, -18, 9, 7, 3.5);
+        ctx.roundRect(-2.5, -18, 9, 7, 3.5);
+        ctx.fill();
+      } else {
+        // 미니 해치백 & 택시: 짧고 동글동글한 캡슐 미니카
+        ctx.beginPath();
+        ctx.roundRect(-18, -16.5, 36, 13.5, 8.5);
+        ctx.fill();
+
+        // 둥근 돔형 지붕 캐빈
+        const roofGrad = ctx.createLinearGradient(0, -26, 0, -13);
+        roofGrad.addColorStop(0, pal.highlight);
+        roofGrad.addColorStop(1, pal.top);
+        ctx.fillStyle = roofGrad;
+        ctx.beginPath();
+        ctx.roundRect(-12.5, -24.5, 23, 12.5, 8.5);
+        ctx.fill();
+
+        // 둥근 앞/옆 창문
+        ctx.fillStyle = "#D8F3FF";
+        ctx.beginPath();
+        ctx.roundRect(-8.5, -21.5, 11, 6.5, 3.5);
+        ctx.roundRect(4, -21.5, 5, 6.5, 2.5);
+        ctx.fill();
+      }
+
+      // 4. 매끈한 플라스틱/젤리 느낌의 상단 글로시 하이라이트
+      ctx.fillStyle = "rgba(255, 255, 255, 0.62)";
+      ctx.beginPath();
+      ctx.ellipse(-2, isBus ? -23.5 : -21.5, 7.5, 2.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 택시 전용 디테일: 작은 체크 띠 + 지붕 위 TAXI 표지판
+      if (isTaxi) {
+        ctx.fillStyle = "#3D405B";
+        for (let tx = -12; tx <= 0; tx += 4) {
+          ctx.fillRect(tx, -10.5, 2, 2);
+        }
+        // 지붕 위 작은 노란/크림 TAXI 표지판
+        ctx.fillStyle = "#FFF8E7";
+        ctx.beginPath();
+        ctx.roundRect(-6.5, -29.5, 11, 5.5, 2.5);
+        ctx.fill();
+
+        ctx.fillStyle = "#4A4E69";
+        ctx.font = 'bold 3.6px sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("TAXI", -1, -26.6);
+      }
+
+      // 5. 귀여운 얼굴 (큰 반짝이는 눈 2개 + 볼터치 + 작은 미소)
+      const eyeY = isBus ? -13.5 : -11.5;
+      const eye1X = 10.5;
+      const eye2X = 15.2;
+
+      // 큰 흰자
+      ctx.fillStyle = "#FFFFFF";
+      ctx.beginPath();
+      ctx.arc(eye1X, eyeY, 2.9, 0, Math.PI * 2);
+      ctx.arc(eye2X, eyeY, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 검은 눈동자
+      ctx.fillStyle = "#22223B";
+      ctx.beginPath();
+      ctx.arc(eye1X + 0.5, eyeY, 1.85, 0, Math.PI * 2);
+      ctx.arc(eye2X + 0.5, eyeY, 1.65, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 눈 안의 작은 반짝이 하이라이트
+      ctx.fillStyle = "#FFFFFF";
+      ctx.beginPath();
+      ctx.arc(eye1X - 0.1, eyeY - 0.7, 0.75, 0, Math.PI * 2);
+      ctx.arc(eye2X - 0.1, eyeY - 0.7, 0.7, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 볼터치 (연분홍 동그란 점)
+      ctx.fillStyle = "rgba(255, 135, 171, 0.75)";
+      ctx.beginPath();
+      ctx.ellipse(8.8, eyeY + 3.6, 2.2, 1.3, 0, 0, Math.PI * 2);
+      ctx.ellipse(16.2, eyeY + 3.4, 1.8, 1.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 작은 미소
+      ctx.strokeStyle = "#5E548E";
+      ctx.lineWidth = 1.25;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(12.8, eyeY + 2.4, 2.1, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+
+      // 6. 앞쪽 크고 굵은 동그란 바퀴 2개 (어두운 타이어 + 크림 휠캡)
+      for (const wx of [-9.5, 9.5]) {
+        ctx.fillStyle = "#3D405B";
+        ctx.beginPath();
+        ctx.arc(wx, -2.5, 6.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#FFF8E7";
+        ctx.beginPath();
+        ctx.arc(wx, -2.5, 2.9, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#E2D4B7";
+        ctx.beginPath();
+        ctx.arc(wx, -2.5, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    /**
+     * 착지 순간 바닥에 작은 하얀 먼지 퍼프 파티클 2~3개를 생성하는 함수
+     */
+    function spawnDustPuffs(wx, worldRow, wz) {
+      if (dustParticles.length >= 12) return;
+      const count = 3;
+      for (let i = 0; i < count; i++) {
+        const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.6;
+        dustParticles.push({
+          wx: wx + Math.cos(angle) * 0.14,
+          worldRow: worldRow + Math.sin(angle) * 0.1,
+          wz: wz + 0.03,
+          vx: Math.cos(angle) * (0.35 + Math.random() * 0.25),
+          vy: Math.sin(angle) * (0.25 + Math.random() * 0.2),
+          vz: 0.25 + Math.random() * 0.2,
+          life: 0.34,
+          maxLife: 0.34,
+          radius: 4.5 + Math.random() * 2.5
+        });
+      }
+    }
+
+    /**
+     * 별 모양 다각형을 그리는 헬퍼 함수 (충돌 시 빙글 도는 별 이펙트용)
+     */
+    function drawStarShape(x, y, outerR, innerR, fillStyle) {
+      ctx.fillStyle = fillStyle;
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const r = i % 2 === 0 ? outerR : innerR;
+        const a = (Math.PI / 5) * i - Math.PI / 2;
+        const px = x + Math.cos(a) * r;
+        const py = y + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    /**
+     * 착지 시 생성된 작은 하얀 먼지 퍼프 파티클을 그리는 함수
+     */
+    function drawDustParticles3D() {
+      for (const p of dustParticles) {
+        const screen = project3D(p.wx, p.worldRow - cameraRow, p.wz);
+        const progress = p.life / p.maxLife;
+        const r = p.radius * screen.scale * (1.2 - progress * 0.4);
+
+        ctx.save();
+        ctx.fillStyle = `rgba(255, 255, 255, ${progress * 0.85})`;
+        ctx.beginPath();
+        ctx.arc(screen.x, screen.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    /**
+     * 둥글고 통통한 크림옐로우(#FFF3B0) 2등신 병아리 캐릭터를 그리는 함수
+     * - 현재보다 1.5배 큰 2등신 알 모양 구체
+     * - 큰 검은 구슬 눈(흰 하이라이트), 작은 연한 오렌지 부리/발(#FFB870), 볼 블러셔, 머리 위 작은 깃털
+     * - 완전 불투명(opacity 1), 대기 숨쉬기(1.0~1.04), 점프 Squash & Stretch, 차 충돌 납작+별 이펙트
+     */
+    function drawClayChicken3D() {
+      ctx.save();
+      ctx.globalAlpha = 1; // 반투명 현상 없이 완전 불투명 보장
+
+      const cx = (player.px + TILE_SIZE / 2) / TILE_SIZE - GRID_COLS / 2;
+      const wy = player.row - cameraRow;
+      const cy = wy + 0.5;
+
+      const lane = lanes.get(player.row);
+      const groundZ = lane
+        ? lane.type === "grass"
+          ? 0.14
+          : lane.type === "road"
+          ? 0.04
+          : 0.23
+        : 0.14;
+
+      // 점프 진행도(0 -> 1)에 따른 Squash & Stretch 및 높이 계산
+      let hopZ = 0;
+      let scaleX = 1;
+      let scaleY = 1;
+
+      if (player.hitByCar) {
+        // 차에 부딪히면 납작하게 눌림
+        scaleX = 1.48;
+        scaleY = 0.34;
+      } else if (player.hopProgress > 0) {
+        const t = 1 - player.hopProgress; // 0(이륙) -> 1(착지 완료)
+        if (t < 0.16) {
+          // 점프 직전 살짝 찌그러짐 (squash)
+          const k = Math.sin((t / 0.16) * Math.PI);
+          scaleX = 1 + k * 0.2;
+          scaleY = 1 - k * 0.2;
+        } else if (t < 0.84) {
+          // 공중 점프: 포물선 높이 + 세로로 늘어남 (stretch)
+          const airT = (t - 0.16) / 0.68;
+          const jumpCurve = Math.sin(airT * Math.PI);
+          hopZ = jumpCurve * 0.45;
+          scaleX = 1 - jumpCurve * 0.13;
+          scaleY = 1 + jumpCurve * 0.18;
+        } else {
+          // 착지 순간 다시 찌그러졌다 복원 (squash -> 1.0)
+          const landT = (t - 0.84) / 0.16;
+          const k = Math.sin(landT * Math.PI);
+          scaleX = 1 + k * 0.22;
+          scaleY = 1 - k * 0.2;
+        }
+      } else {
+        // 대기 중: 숨 쉬듯 위아래로 살짝 부풀었다 줄어드는 모션 (scale 1.0 <-> 1.04)
+        const breath = (Math.sin(player.idleTime * 4.2) + 1) * 0.5; // 0 ~ 1
+        scaleY = 1.0 + breath * 0.04;
+        scaleX = 1.0 + (1 - breath) * 0.02;
+      }
+
+      const shadowScale = Math.max(0.55, 1 - hopZ * 0.75);
+
+      // 1. 바닥 소프트 섀도우 (점프 시 작아짐, 1.2배 크기 반영)
+      drawSoftShadow3D(cx, cy, groundZ + 0.006, 0.5 * shadowScale, 0.36 * shadowScale, 0.22);
+
+      // 캐릭터 바닥 기준점 투영 (기존 1.5배 대비 약 1.2배 = 1.8배 스케일 적용)
+      const basePos = project3D(cx, cy, groundZ + hopZ);
+      const s = basePos.scale * 1.8;
+      const dir = player.facingDir;
+
+      ctx.save();
+      ctx.translate(basePos.x, basePos.y);
+      ctx.scale(scaleX * s, scaleY * s);
+
+      // 2. 연한 오렌지(#FFB870) 통통한 발 2개
+      ctx.fillStyle = "#E69B52";
+      ctx.beginPath();
+      ctx.ellipse(-5.5, -1, 4.2, 2.4, 0, 0, Math.PI * 2);
+      ctx.ellipse(5.5, -1, 4.2, 2.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#FFB870";
+      ctx.beginPath();
+      ctx.ellipse(-5.5, -2.2, 4.2, 2.4, 0, 0, Math.PI * 2);
+      ctx.ellipse(5.5, -2.2, 4.2, 2.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3. 둥근 알 모양 2등신 구체 몸통 (#FFF3B0 크림옐로우, 완전 불투명)
+      const bodyGrad = ctx.createRadialGradient(-5, -21, 3, 0, -14, 19);
+      bodyGrad.addColorStop(0, "#FFF9D6");  // 밝은 하이라이트
+      bodyGrad.addColorStop(0.55, "#FFF3B0"); // 크림옐로우 기본색
+      bodyGrad.addColorStop(1, "#EAD88A");  // 부드러운 앰비언트 음영
+
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath();
+      // 머리와 몸이 하나로 이어진 통통한 알 모양
+      ctx.ellipse(0, -14.5, 14.5, 13.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 통통한 양쪽 날개 (몸통 옆에 살짝 붙은 둥근 날개)
+      ctx.fillStyle = "#F5E498";
+      ctx.beginPath();
+      ctx.ellipse(-13.2, -12, 3.2, 5.2, 0.25, 0, Math.PI * 2);
+      ctx.ellipse(13.2, -12, 3.2, 5.2, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 4. 머리 위 작은 깃털 한 가닥
+      ctx.save();
+      ctx.translate(0, -27.5);
+      ctx.rotate(dir * 0.25);
+      ctx.fillStyle = "#FFF3B0";
+      ctx.beginPath();
+      ctx.ellipse(0, -3.5, 2.4, 4.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#FFE58F";
+      ctx.beginPath();
+      ctx.ellipse(0.6, -3.5, 1.3, 3.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // 5. 얼굴 방향 오프셋 (좌/우 바라보는 느낌)
+      const faceShift = dir * 2.2;
+
+      // 양 볼 연한 분홍색 블러셔 (동그란 점)
+      ctx.fillStyle = "#FFB3C7";
+      ctx.beginPath();
+      ctx.ellipse(-7.8 + faceShift, -13.5, 2.8, 2.0, 0, 0, Math.PI * 2);
+      ctx.ellipse(7.8 + faceShift, -13.5, 2.8, 2.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 6. 큰 검은 구슬 눈 2개 + 흰 하이라이트 점
+      const leftEyeX = -4.8 + faceShift;
+      const rightEyeX = 4.8 + faceShift;
+      const eyeY = -17.2;
+
+      ctx.fillStyle = "#22223B";
+      ctx.beginPath();
+      ctx.arc(leftEyeX, eyeY, 2.5, 0, Math.PI * 2);
+      ctx.arc(rightEyeX, eyeY, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 눈 안의 흰 하이라이트 점
+      ctx.fillStyle = "#FFFFFF";
+      ctx.beginPath();
+      ctx.arc(leftEyeX - 0.8, eyeY - 0.9, 0.9, 0, Math.PI * 2);
+      ctx.arc(rightEyeX - 0.8, eyeY - 0.9, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 7. 작은 연한 오렌지(#FFB870) 부리
+      ctx.fillStyle = "#EB9648";
+      ctx.beginPath();
+      ctx.ellipse(faceShift, -14.2, 3.2, 2.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#FFB870";
+      ctx.beginPath();
+      ctx.ellipse(faceShift, -15.0, 3.2, 2.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+
+      // 8. 차에 부딪힌 경우 머리 위에서 별 모양 파티클 3개가 빙글 도는 이펙트
+      if (player.hitByCar) {
+        const starCenter = project3D(cx, cy, groundZ + 0.42);
+        for (let i = 0; i < 3; i++) {
+          const a = player.starAngle + (Math.PI * 2 * i) / 3;
+          const sx = starCenter.x + Math.cos(a) * 18 * starCenter.scale;
+          const sy = starCenter.y + Math.sin(a) * 7 * starCenter.scale;
+          drawStarShape(sx, sy, 6 * starCenter.scale, 2.8 * starCenter.scale, "#FFE066");
+        }
+      }
+
+      ctx.restore();
+    }
+
+    /**
+     * 원근 투영 화가 알고리즘으로 전체 파스텔 토이 월드를 그리는 함수
+     */
+    function drawWorld3D() {
+      // 배경(화면 바깥 하늘): 연한 하늘색(#DDF1FF) -> 연보라(#F3E5FF) 그라데이션
+      const bgGrad = ctx.createLinearGradient(0, 0, 0, LOGICAL_HEIGHT);
+      bgGrad.addColorStop(0, "#DDF1FF");
+      bgGrad.addColorStop(1, "#F3E5FF");
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+
+      const visibleLanes = Array.from(lanes.values())
+        .filter((lane) => {
+          const wy = lane.row - cameraRow;
+          return wy >= -1.5 && wy <= GRID_ROWS + 5;
+        })
+        .sort((a, b) => b.row - a.row);
+
+      for (const lane of visibleLanes) {
+        const wy = lane.row - cameraRow;
+
+        drawLaneFloor3D(lane);
+
+        if (lane.type === "grass" && lane.decorations.length > 0) {
+          for (const deco of lane.decorations) {
+            drawGrassDecoration3D(deco, wy);
+          }
+        }
+
+        if (lane.type === "river") {
+          for (const log of lane.logs) {
+            drawClayLog3D(log, wy);
+          }
+        }
+
+        if (lane.type === "grass" && lane.trees.size > 0) {
+          const sortedTrees = Array.from(lane.trees).sort(
+            (c1, c2) => Math.abs(c2 - 4) - Math.abs(c1 - 4)
+          );
+          for (const col of sortedTrees) {
+            drawPuffTree3D(col, wy, lane.treeKinds.get(col));
+          }
+        }
+
+        if (lane.type === "road") {
+          for (const car of lane.cars) {
+            drawClayCar3D(car, wy);
+          }
+        }
+
+        if (lane.row === player.row) {
+          drawDustParticles3D();
+          drawClayChicken3D();
+        }
+      }
+
+      // 배경을 천천히 지나가는 구름 그림자와 작은 나비 (최대 2개씩)
+      for (const cloud of ambientClouds) {
+        drawSoftShadow3D(cloud.wx, cloud.rowOffset, 0.15, cloud.rx, cloud.ry, 0.045);
+      }
+      for (const bf of ambientButterflies) {
+        const p = project3D(bf.wx, bf.rowOffset, 0.95 + Math.sin(animTime * 4 + bf.phase) * 0.1);
+        const flap = Math.abs(Math.sin(animTime * 12 + bf.phase));
+        const wingW = 4.5 * p.scale * (0.4 + flap * 0.6);
+        const wingH = 3.5 * p.scale;
+        ctx.fillStyle = bf.color;
+        ctx.beginPath();
+        ctx.ellipse(p.x - wingW * 0.7, p.y, wingW, wingH, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(p.x + wingW * 0.7, p.y, wingW, wingH, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    /**
+     * 작은 왕관 아이콘을 그리는 헬퍼 함수
+     */
+    function drawCrownIcon(x, y, size) {
+      ctx.save();
+      ctx.fillStyle = "#F5B841";
+      ctx.beginPath();
+      ctx.moveTo(x - size, y + size * 0.5);
+      ctx.lineTo(x - size, y - size * 0.4);
+      ctx.lineTo(x - size * 0.35, y + size * 0.05);
+      ctx.lineTo(x, y - size * 0.6);
+      ctx.lineTo(x + size * 0.35, y + size * 0.05);
+      ctx.lineTo(x + size, y - size * 0.4);
+      ctx.lineTo(x + size, y + size * 0.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    /**
+     * 화면 왼쪽 위에 둥근 알약(pill) 모양 흰색 반투명 박스로 점수와 최고 점수를 표시하는 함수
+     */
+    function drawScoreHUD() {
+      ctx.save();
+      const x = 14;
+      const y = 14;
+      const w = 188;
+      const h = 44;
+      const r = h / 2;
+
+      // 불투명한 흰색에 가까운 둥근 알약(pill) 모양 박스 (그림자 없이 깔끔하게)
+      ctx.fillStyle = "rgba(255, 255, 255, 0.97)";
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      ctx.fill();
+
+      ctx.strokeStyle = "rgba(201, 182, 242, 0.7)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // 점수 숫자는 크게
+      ctx.fillStyle = "#5E548E";
+      ctx.font = `bold 22px ${ROUND_FONT}`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`${score}`, 30, y + h / 2 + 1);
+
+      // 구분선
+      ctx.fillStyle = "rgba(180, 170, 210, 0.45)";
+      ctx.fillRect(88, y + 11, 1.5, h - 22);
+
+      // 작은 왕관 아이콘 + 최고 점수
+      drawCrownIcon(110, y + h / 2, 7.5);
+      ctx.fillStyle = "#E07A5F";
+      ctx.font = `bold 16px ${ROUND_FONT}`;
+      ctx.fillText(`${highScore}`, 124, y + h / 2 + 1);
+      ctx.restore();
+    }
+
+    /**
+     * 시작 화면(제목과 "스페이스바를 눌러 시작" 안내)을 파스텔 스타일로 그리는 함수
+     */
+    function drawStartScreen() {
+      ctx.fillStyle = "rgba(243, 229, 255, 0.52)";
+      ctx.fillRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+
+      ctx.save();
+      ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
+      ctx.beginPath();
+      ctx.roundRect(45, LOGICAL_HEIGHT / 2 - 90, LOGICAL_WIDTH - 90, 180, 26);
+      ctx.fill();
+      ctx.strokeStyle = "#C9B6F2";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = "#5E548E";
+      ctx.font = `bold 28px ${ROUND_FONT}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("3D 무한 길건너 게임", LOGICAL_WIDTH / 2, LOGICAL_HEIGHT / 2 - 36);
+
+      drawCrownIcon(LOGICAL_WIDTH / 2 - 42, LOGICAL_HEIGHT / 2 + 5, 7);
+      ctx.fillStyle = "#E07A5F";
+      ctx.font = `bold 16px ${ROUND_FONT}`;
+      ctx.fillText(`최고 점수: ${highScore}`, LOGICAL_WIDTH / 2 + 8, LOGICAL_HEIGHT / 2 + 6);
+
+      ctx.fillStyle = "#4A9E6D";
+      ctx.font = `bold 19px ${ROUND_FONT}`;
+      ctx.fillText("스페이스바를 눌러 시작", LOGICAL_WIDTH / 2, LOGICAL_HEIGHT / 2 + 48);
+    }
+
+    /**
+     * 게임 오버 화면: 파스텔 팝업 카드 + 둥근 "다시 하기" 버튼으로 구성
+     */
+    function drawGameOver() {
+      ctx.fillStyle = "rgba(221, 241, 255, 0.56)";
+      ctx.fillRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+
+      // 파스텔 팝업 카드
+      ctx.save();
+      ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+      ctx.beginPath();
+      ctx.roundRect(45, LOGICAL_HEIGHT / 2 - 115, LOGICAL_WIDTH - 90, 230, 28);
+      ctx.fill();
+      ctx.strokeStyle = "#FFB3C7";
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = "#E66A84";
+      ctx.font = `bold 36px ${ROUND_FONT}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("GAME OVER", LOGICAL_WIDTH / 2, LOGICAL_HEIGHT / 2 - 64);
+
+      ctx.fillStyle = "#5E548E";
+      ctx.font = `bold 18px ${ROUND_FONT}`;
+      ctx.fillText(`이번 점수  ${score}`, LOGICAL_WIDTH / 2, LOGICAL_HEIGHT / 2 - 20);
+
+      drawCrownIcon(LOGICAL_WIDTH / 2 - 44, LOGICAL_HEIGHT / 2 + 8, 7);
+      ctx.fillStyle = "#E07A5F";
+      ctx.font = `bold 16px ${ROUND_FONT}`;
+      ctx.fillText(`최고 점수  ${highScore}`, LOGICAL_WIDTH / 2 + 10, LOGICAL_HEIGHT / 2 + 9);
+
+      // 둥근 "다시 하기" 버튼
+      const btn = retryBtnBounds;
+      ctx.save();
+      ctx.fillStyle = "#A8E6CF";
+      ctx.beginPath();
+      ctx.roundRect(btn.x, btn.y, btn.w, btn.h, btn.h / 2);
+      ctx.fill();
+      ctx.strokeStyle = "#72BD9F";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      ctx.fillStyle = "#2E5A44";
+      ctx.font = `bold 18px ${ROUND_FONT}`;
+      ctx.fillText("다시 하기", btn.x + btn.w / 2, btn.y + btn.h / 2 + 1);
+      ctx.restore();
+    }
+
+    /**
+     * 전체 화면을 다시 그리는 렌더링 함수
+     */
+    function render() {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.clearRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+      drawWorld3D();
+
+      if (gameState === "start") {
+        drawStartScreen();
+      } else {
+        drawScoreHUD();
+        if (gameState === "gameover") {
+          drawGameOver();
+        }
+      }
+    }
+
+    // =========================================================================
+    // 게임 로직 (이동, 충돌, 통나무, 점수, 재시작 - 기존 그대로 유지)
+    // =========================================================================
+
+    /**
+     * 매 프레임 카메라, 자동차, 통나무를 갱신하고 충돌/익사/이탈을 판정하는 함수
+     * @param {number} dt 이전 프레임으로부터 경과 시간(초)
+     */
+    function update(dt) {
+      animTime += dt;
+      player.idleTime += dt;
+
+      // 구름 그림자 및 나비 천천히 이동
+      for (const cloud of ambientClouds) {
+        cloud.wx += cloud.speed * dt;
+        if (cloud.wx > 6.5) cloud.wx = -6.5;
+      }
+      for (const bf of ambientButterflies) {
+        bf.wx += bf.vx * dt;
+        if (bf.wx > 5.5) bf.wx = -5.5;
+        if (bf.wx < -5.5) bf.wx = 5.5;
+      }
+
+      // 착지 먼지 퍼프 파티클 갱신
+      for (let i = dustParticles.length - 1; i >= 0; i--) {
+        const p = dustParticles[i];
+        p.wx += p.vx * dt;
+        p.worldRow += p.vy * dt;
+        p.wz += p.vz * dt;
+        p.vz -= 0.9 * dt;
+        p.life -= dt;
+        if (p.life <= 0) {
+          dustParticles.splice(i, 1);
+        }
+      }
+
+      if (gameState === "gameover") {
+        // 차 충돌 시 별 이펙트는 계속 빙글 돔
+        if (player.hitByCar) {
+          player.starAngle += dt * 4.5;
+        }
+        return;
+      }
+
+      if (player.hopProgress > 0) {
+        player.hopProgress = Math.max(0, player.hopProgress - dt * 6);
+        // 착지 순간(진행도 84% 지점) 바닥에 작은 하얀 먼지 퍼프 3개 생성
+        if (player.hopProgress <= 0.16 && !player.landingDustSpawned) {
+          player.landingDustSpawned = true;
+          const cx = (player.px + TILE_SIZE / 2) / TILE_SIZE - GRID_COLS / 2;
+          const lane = lanes.get(player.row);
+          const groundZ = lane
+            ? lane.type === "grass"
+              ? 0.14
+              : lane.type === "road"
+              ? 0.04
+              : 0.23
+            : 0.14;
+          spawnDustPuffs(cx, player.row + 0.5, groundZ);
+        }
+      }
+
+      const targetCameraRow = Math.max(0, player.row - 2);
+      if (targetCameraRow > cameraRow) {
+        cameraRow += (targetCameraRow - cameraRow) * Math.min(1, dt * 8);
+      }
+      syncLanesWithCamera();
+
+      // 점수가 올라갈수록 자동차 속도가 조금씩 빨라짐 (최대 2.2배)
+      const carSpeedMultiplier = Math.min(2.2, 1 + score * 0.015);
+
+      for (const lane of lanes.values()) {
+        for (const log of lane.logs) {
+          log.x += log.dir * log.speed * dt;
+          if (log.dir === 1 && log.x > LOGICAL_WIDTH) {
+            log.x = -log.width;
+          } else if (log.dir === -1 && log.x < -log.width) {
+            log.x = LOGICAL_WIDTH;
+          }
+        }
+
+        for (const car of lane.cars) {
+          car.x += car.dir * car.speed * carSpeedMultiplier * dt;
+          if (car.dir === 1 && car.x > LOGICAL_WIDTH) {
+            car.x = -car.width;
+          } else if (car.dir === -1 && car.x < -car.width) {
+            car.x = LOGICAL_WIDTH;
+          }
+        }
+      }
+
+      if (gameState !== "playing") return;
+
+      const currentLane = lanes.get(player.row);
+      if (!currentLane) return;
+
+      if (currentLane.type === "river") {
+        const playerCenterX = player.px + TILE_SIZE / 2;
+        const ridingLog = currentLane.logs.find(
+          (log) => playerCenterX >= log.x && playerCenterX <= log.x + log.width
+        );
+
+        if (!ridingLog) {
+          gameState = "gameover";
+          return;
+        }
+
+        player.px += ridingLog.dir * ridingLog.speed * dt;
+
+        const movedCenterX = player.px + TILE_SIZE / 2;
+        if (movedCenterX < 0 || movedCenterX > LOGICAL_WIDTH) {
+          gameState = "gameover";
+          return;
+        }
+      } else if (currentLane.type === "road") {
+        // 바뀐 크기에 맞춰 자동 조정하되, 시각 크기보다 약간 작아 공정한 히트박스 적용
+        const playerPadding = 12;
+        const carPadding = 14;
+        const playerLeft = player.px + playerPadding;
+        const playerRight = player.px + TILE_SIZE - playerPadding;
+
+        for (const car of currentLane.cars) {
+          const carLeft = car.x + carPadding;
+          const carRight = car.x + car.width - carPadding;
+
+          if (playerLeft < carRight && playerRight > carLeft) {
+            player.hitByCar = true;
+            gameState = "gameover";
+            return;
+          }
+        }
+      }
+    }
+
+    /**
+     * 플레이어를 지정된 변화량(dx, dy)만큼 이동시키는 함수
+     */
+    function movePlayer(dx, dy) {
+      if (gameState !== "playing") return;
+
+      const nextRow = player.row + dy;
+      const minAllowedRow = Math.max(0, Math.floor(cameraRow));
+      if (nextRow < minAllowedRow) return;
+
+      let nextPx = player.px + dx * TILE_SIZE;
+      const targetLane = lanes.get(nextRow);
+
+      if (!targetLane || targetLane.type !== "river") {
+        nextPx = Math.round(nextPx / TILE_SIZE) * TILE_SIZE;
+      }
+
+      if (nextPx < 0 || nextPx > LOGICAL_WIDTH - TILE_SIZE) return;
+
+      const targetCol = Math.round(nextPx / TILE_SIZE);
+      if (targetLane && targetLane.type === "grass" && targetLane.trees.has(targetCol)) {
+        return;
+      }
+
+      player.px = nextPx;
+      player.row = nextRow;
+      player.hopProgress = 1;
+      player.landingDustSpawned = false;
+      if (dx !== 0) {
+        player.facingDir = dx > 0 ? 1 : -1;
+      }
+      playMoveSound();
+
+      if (player.row > score) {
+        score = player.row;
+        if (score > highScore) {
+          highScore = score;
+          saveHighScore(highScore);
+        }
+      }
+    }
+
+    // 게임오버 "다시 하기" 버튼 및 시작 화면 클릭/터치 지원
+    canvas.addEventListener("click", (event) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = ((event.clientX - rect.left) / rect.width) * LOGICAL_WIDTH;
+      const my = ((event.clientY - rect.top) / rect.height) * LOGICAL_HEIGHT;
+
+      if (gameState === "start") {
+        gameState = "playing";
+        playMoveSound();
+      } else if (gameState === "gameover") {
+        const b = retryBtnBounds;
+        if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+          resetGame("playing");
+        }
+      }
+    });
+
+    // 키보드 입력 이벤트 등록
+    window.addEventListener("keydown", (event) => {
+      if (event.code === "Space") {
+        event.preventDefault();
+        if (gameState === "start") {
+          gameState = "playing";
+          playMoveSound();
+        } else if (gameState === "gameover") {
+          resetGame("playing");
+        }
+        return;
+      }
+
+      if (event.repeat) return;
+
+      const key = event.key.toLowerCase();
+
+      switch (key) {
+        case "arrowup":
+        case "w":
+          event.preventDefault();
+          movePlayer(0, 1);
+          break;
+        case "arrowdown":
+        case "s":
+          event.preventDefault();
+          movePlayer(0, -1);
+          break;
+        case "arrowleft":
+        case "a":
+          event.preventDefault();
+          movePlayer(-1, 0);
+          break;
+        case "arrowright":
+        case "d":
+          event.preventDefault();
+          movePlayer(1, 0);
+          break;
+      }
+    });
+
+    /**
+     * requestAnimationFrame 기반 메인 게임 루프
+     */
+    function gameLoop(timestamp) {
+      const dt = lastTime ? Math.min((timestamp - lastTime) / 1000, 0.05) : 0;
+      lastTime = timestamp;
+
+      update(dt);
+      render();
+
+      requestAnimationFrame(gameLoop);
+    }
+
+    // 게임 초기화 및 루프 시작 (시작 화면 상태로 시작)
+    resetGame("start");
+    requestAnimationFrame(gameLoop);
+  </script>
+</body>
+</html>
